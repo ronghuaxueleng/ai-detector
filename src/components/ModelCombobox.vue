@@ -1,8 +1,13 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted } from "vue";
+import { ref, computed, watch, nextTick, onMounted, onUnmounted } from "vue";
 import { RotateCw, ChevronDown } from "@lucide/vue";
 import ModelDropdownMenu from "./model-combobox/ModelDropdownMenu.vue";
-import { useModelFetch } from "./model-combobox/useModelFetch";
+import {
+  useModelFetch,
+  filterModelsByQuery,
+  getNextHighlightedIndex,
+  resolveInitialHighlightedIndex,
+} from "./model-combobox/useModelFetch";
 import { isValidBaseUrl, isValidApiKey } from "./model-combobox/modelStorage";
 
 const props = withDefaults(
@@ -39,15 +44,17 @@ const emit = defineEmits<{
 }>();
 
 const comboboxRef = ref<HTMLDivElement | null>(null);
+const inputRef = ref<HTMLInputElement | null>(null);
 const isOpen = ref(false);
+const isFiltering = ref(false);
+const filterQuery = ref("");
+const highlightedIndex = ref(-1);
 const placement = ref<"bottom" | "top">("bottom");
 
 const {
   availableModels,
   isFetchedFromApi,
   isFetching,
-  statusBarText,
-  statusColor,
   fetchModels,
   checkAndTriggerAutoFetch,
   selectModel,
@@ -57,39 +64,83 @@ const {
   emit,
 });
 
+const displayedModels = computed(() => {
+  return isFiltering.value
+    ? filterModelsByQuery(availableModels.value, filterQuery.value)
+    : availableModels.value;
+});
+
+// 输入筛选无匹配项时不显示下拉列表；手动点击下拉或刷新按钮时仍显示完整列表或空态提示
+const isDropdownVisible = computed(() => {
+  return isOpen.value && (!isFiltering.value || displayedModels.value.length > 0);
+});
+
+watch(displayedModels, (models) => {
+  if (!isDropdownVisible.value) return;
+  if (models.length === 0) {
+    highlightedIndex.value = -1;
+    return;
+  }
+  if (highlightedIndex.value < 0 || highlightedIndex.value >= models.length) {
+    highlightedIndex.value = resolveInitialHighlightedIndex(models, props.modelValue);
+  }
+});
+
 function calculatePlacement(): void {
   if (!comboboxRef.value) return;
   const rect = comboboxRef.value.getBoundingClientRect();
   const spaceBelow = window.innerHeight - rect.bottom;
   const spaceAbove = rect.top;
 
-  if (spaceBelow < 280 && spaceAbove > spaceBelow) {
+  if (spaceBelow < 230 && spaceAbove > spaceBelow) {
     placement.value = "top";
   } else {
     placement.value = "bottom";
   }
 }
 
-function openDropdown(): void {
+function openDropdown(initialIndex?: number): void {
   if (props.disabled) return;
   calculatePlacement();
   isOpen.value = true;
+  highlightedIndex.value =
+    initialIndex !== undefined
+      ? initialIndex
+      : resolveInitialHighlightedIndex(displayedModels.value, props.modelValue);
 }
 
 function closeDropdown(): void {
   isOpen.value = false;
+  isFiltering.value = false;
+  filterQuery.value = "";
+  highlightedIndex.value = -1;
 }
 
 function toggleDropdown(): void {
   if (props.disabled) return;
-  if (isOpen.value) {
+  if (isDropdownVisible.value) {
     closeDropdown();
   } else {
+    isFiltering.value = false;
+    filterQuery.value = "";
     openDropdown();
+    nextTick(() => {
+      inputRef.value?.focus();
+    });
     if (!isFetchedFromApi.value && isValidBaseUrl(props.baseUrl) && isValidApiKey(props.apiKey)) {
       void fetchModels({ autoSelectFirst: false });
     }
   }
+}
+
+function handleManualFetch(): void {
+  if (props.disabled) return;
+  isFiltering.value = false;
+  filterQuery.value = "";
+  if (!isOpen.value) {
+    openDropdown();
+  }
+  void fetchModels({ autoSelectFirst: false });
 }
 
 function handleSelect(model: string): void {
@@ -99,8 +150,61 @@ function handleSelect(model: string): void {
 
 function handleInput(e: Event): void {
   const target = e.target as HTMLInputElement;
-  emit("update:modelValue", target.value);
+  const value = target.value;
+  filterQuery.value = value;
+  isFiltering.value = true;
+  emit("update:modelValue", value);
   emit("update:isCustomModel", true);
+
+  const matched = filterModelsByQuery(availableModels.value, value);
+  if (matched.length > 0) {
+    openDropdown(resolveInitialHighlightedIndex(matched, value));
+  } else {
+    isOpen.value = false;
+    highlightedIndex.value = -1;
+  }
+}
+
+function handleInputKeydown(e: KeyboardEvent): void {
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    const direction = e.key === "ArrowDown" ? "next" : "prev";
+    if (isDropdownVisible.value && displayedModels.value.length > 0) {
+      e.preventDefault();
+      highlightedIndex.value = getNextHighlightedIndex(
+        highlightedIndex.value,
+        displayedModels.value.length,
+        direction
+      );
+      return;
+    }
+
+    if (availableModels.value.length > 0) {
+      e.preventDefault();
+      isFiltering.value = false;
+      filterQuery.value = "";
+      const matchedIndex = availableModels.value.indexOf(props.modelValue);
+      const initialIndex =
+        matchedIndex >= 0 ? matchedIndex : direction === "next" ? 0 : availableModels.value.length - 1;
+      openDropdown(initialIndex);
+      return;
+    }
+  }
+
+  if (!isDropdownVisible.value) return;
+
+  if (e.key === "Enter" && !e.isComposing) {
+    const target = displayedModels.value[highlightedIndex.value];
+    if (target) {
+      e.preventDefault();
+      e.stopPropagation();
+      handleSelect(target);
+    }
+  } else if (e.key === "Escape") {
+    e.stopPropagation();
+    closeDropdown();
+  } else if (e.key === "Tab") {
+    closeDropdown();
+  }
 }
 
 function handleDocumentClick(e: MouseEvent): void {
@@ -132,9 +236,10 @@ defineExpose({
   <div
     ref="comboboxRef"
     class="model-combobox-wrapper"
-    :class="{ 'combobox-open': isOpen, 'is-disabled': disabled }"
+    :class="{ 'combobox-open': isDropdownVisible, 'is-disabled': disabled }"
   >
     <input
+      ref="inputRef"
       type="text"
       :id="id"
       :value="modelValue"
@@ -145,6 +250,7 @@ defineExpose({
       :placeholder="placeholder"
       :title="title"
       @input="handleInput"
+      @keydown="handleInputKeydown"
     />
     <div class="combobox-actions">
       <button
@@ -153,7 +259,7 @@ defineExpose({
         :id="id ? `${id}-btn-fetch` : 'btn-fetch-models'"
         title="获取当前 key 允许的模型列表"
         :disabled="disabled || isFetching"
-        @click.stop="() => { if (disabled) return; if (!isOpen) openDropdown(); void fetchModels({ autoSelectFirst: false }); }"
+        @click.stop="handleManualFetch"
       >
         <RotateCw
           class="refresh-icon"
@@ -178,14 +284,15 @@ defineExpose({
 
     <!-- 下拉菜单 -->
     <ModelDropdownMenu
-      :is-open="isOpen"
+      :is-open="isDropdownVisible"
       :placement="placement"
       :id="id"
       :model-value="modelValue"
-      :available-models="availableModels"
+      :models="displayedModels"
       :is-fetched-from-api="isFetchedFromApi"
-      :status-bar-text="statusBarText"
-      :status-color="statusColor"
+      :is-fetching="isFetching"
+      :highlighted-index="highlightedIndex"
+      @hover="(index) => (highlightedIndex = index)"
       @select="handleSelect"
     />
   </div>
@@ -240,7 +347,7 @@ defineExpose({
       }
 
       &:disabled {
-        opacity: 0.35;
+        opacity: 0.5;
         cursor: not-allowed;
         pointer-events: none;
       }

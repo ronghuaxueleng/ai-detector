@@ -5,11 +5,17 @@ import type { ClientConfig, PelicanHistoryItem } from "../types";
 import {
   PELICAN_PROMPT_STORAGE_KEY,
   PELICAN_CUSTOM_PROMPT_STORAGE_KEY,
+  PELICAN_CUSTOM_PRESETS_STORAGE_KEY,
   PELICAN_HISTORY_STORAGE_KEY,
   DEFAULT_REQUEST_RETRY_COUNT,
   DEFAULT_REQUEST_RETRY_DELAY_MS,
 } from "../constants";
-import { PELICAN_PRESETS } from "../data/pelicanPresets";
+import {
+  type PelicanCustomPreset,
+  isBuiltInPelicanPresetId,
+  isBuiltInPelicanPresetPrompt,
+  generateNextCustomPresetName,
+} from "../data/pelicanPresets";
 import { sleep } from "../utils/timer";
 import { isTimeoutError } from "../utils/retry";
 import { maskApiKey } from "../utils/pelicanFormatters";
@@ -224,24 +230,77 @@ function loadInitialPelicanPrompt(): string {
   return DEFAULT_PELICAN_PROMPT;
 }
 
-function isPresetPrompt(prompt: string): boolean {
-  return PELICAN_PRESETS.some((preset) => preset.prompt === prompt);
+function generateCustomPresetId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `custom_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function loadInitialPelicanCustomPrompt(currentPrompt: string): string {
+function persistPelicanCustomPresets(list: PelicanCustomPreset[]): void {
   try {
-    const saved = localStorage.getItem(PELICAN_CUSTOM_PROMPT_STORAGE_KEY);
-    if (saved && saved.trim()) {
-      return saved;
+    localStorage.setItem(PELICAN_CUSTOM_PRESETS_STORAGE_KEY, JSON.stringify(list));
+    localStorage.removeItem(PELICAN_CUSTOM_PROMPT_STORAGE_KEY);
+  } catch {
+    // 忽略存储写入异常
+  }
+}
+
+function loadInitialPelicanCustomPresets(currentPrompt: string): PelicanCustomPreset[] {
+  try {
+    const raw = localStorage.getItem(PELICAN_CUSTOM_PRESETS_STORAGE_KEY);
+    if (raw !== null) {
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      const seenIds = new Set<string>();
+      const seenPrompts = new Set<string>();
+      const result: PelicanCustomPreset[] = [];
+      for (const item of parsed) {
+        if (!item || typeof item !== "object") continue;
+        const id = typeof item.id === "string" ? item.id.trim() : "";
+        const name = typeof item.name === "string" ? item.name.trim() : "";
+        const prompt = typeof item.prompt === "string" ? item.prompt.trim() : "";
+        if (!id || !name || !prompt) continue;
+        if (isBuiltInPelicanPresetId(id) || isBuiltInPelicanPresetPrompt(prompt)) continue;
+        if (seenIds.has(id) || seenPrompts.has(prompt)) continue;
+        seenIds.add(id);
+        seenPrompts.add(prompt);
+        result.push({ id, name, prompt });
+      }
+      return result;
+    }
+
+    // 兼容旧版本单条自定义提示词的平滑迁移
+    const legacySaved = localStorage.getItem(PELICAN_CUSTOM_PROMPT_STORAGE_KEY)?.trim() || "";
+    if (legacySaved && !isBuiltInPelicanPresetPrompt(legacySaved)) {
+      return [
+        {
+          id: generateCustomPresetId(),
+          name: "自定义",
+          prompt: legacySaved,
+        },
+      ];
     }
   } catch {
     // 忽略存储读取异常
   }
-  // 旧版本仅持久化了当前提示词，非预设内容即视为上次的自定义内容
-  return isPresetPrompt(currentPrompt) ? "" : currentPrompt;
+
+  // 更早版本仅持久化了当前提示词，非预设内容迁移为首条自定义预设
+  const trimmedCurrent = currentPrompt.trim();
+  if (trimmedCurrent && !isBuiltInPelicanPresetPrompt(trimmedCurrent)) {
+    return [
+      {
+        id: generateCustomPresetId(),
+        name: "自定义",
+        prompt: trimmedCurrent,
+      },
+    ];
+  }
+  return [];
 }
 
 const STREAM_TEXT_TAIL_LENGTH = 160;
+const IMPLICIT_THINKING_MIN_MS = 500;
 
 function loadInitialPelicanHistory(): PelicanHistoryItem[] {
   try {
@@ -294,7 +353,9 @@ export const usePelicanTestStore = defineStore("pelicanTest", () => {
   const hasTested = ref(false);
   const hasResult = ref(false);
   const pelicanPrompt = ref(loadInitialPelicanPrompt());
-  const pelicanCustomPrompt = ref(loadInitialPelicanCustomPrompt(pelicanPrompt.value));
+  const pelicanCustomPresets = ref<PelicanCustomPreset[]>(
+    loadInitialPelicanCustomPresets(pelicanPrompt.value)
+  );
   const pelicanHistoryList = ref<PelicanHistoryItem[]>(loadInitialPelicanHistory());
 
   const settingsStore = useSettingsStore();
@@ -381,14 +442,49 @@ export const usePelicanTestStore = defineStore("pelicanTest", () => {
       } else {
         localStorage.setItem(PELICAN_PROMPT_STORAGE_KEY, finalPrompt);
       }
-      // 与任何预设都不一致的提示词归入「自定义」预设，供下次直接复用
-      if (!isPresetPrompt(finalPrompt)) {
-        pelicanCustomPrompt.value = finalPrompt;
-        localStorage.setItem(PELICAN_CUSTOM_PROMPT_STORAGE_KEY, finalPrompt);
+      // 与内置模板和已有自定义项都不一致的提示词，自动追加到自定义预设列表末尾
+      if (
+        !isBuiltInPelicanPresetPrompt(finalPrompt) &&
+        !pelicanCustomPresets.value.some((item) => item.prompt === finalPrompt)
+      ) {
+        const nextPreset: PelicanCustomPreset = {
+          id: generateCustomPresetId(),
+          name: generateNextCustomPresetName(pelicanCustomPresets.value),
+          prompt: finalPrompt,
+        };
+        const updated = [...pelicanCustomPresets.value, nextPreset];
+        pelicanCustomPresets.value = updated;
+        persistPelicanCustomPresets(updated);
       }
     } catch {
       // 忽略存储写入异常
     }
+  }
+
+  function renamePelicanCustomPreset(id: string, newName: string): boolean {
+    if (isBuiltInPelicanPresetId(id)) return false;
+    const trimmedName = newName.trim();
+    if (!trimmedName) return false;
+    const target = pelicanCustomPresets.value.find((item) => item.id === id);
+    if (!target || target.name === trimmedName) return false;
+
+    const updated = pelicanCustomPresets.value.map((item) =>
+      item.id === id ? { ...item, name: trimmedName } : item
+    );
+    pelicanCustomPresets.value = updated;
+    persistPelicanCustomPresets(updated);
+    return true;
+  }
+
+  function deletePelicanCustomPreset(id: string): boolean {
+    if (isBuiltInPelicanPresetId(id)) return false;
+    const exists = pelicanCustomPresets.value.some((item) => item.id === id);
+    if (!exists) return false;
+
+    const updated = pelicanCustomPresets.value.filter((item) => item.id !== id);
+    pelicanCustomPresets.value = updated;
+    persistPelicanCustomPresets(updated);
+    return true;
   }
 
   function resetPelicanPrompt(): void {
@@ -419,12 +515,24 @@ export const usePelicanTestStore = defineStore("pelicanTest", () => {
   let testStartTime = 0;
   // 非 0 表示当前请求仍在等待首个正文字符，由计时器实时刷新 thinkingMs
   let thinkingStartTime = 0;
+  let hasExplicitReasoning = false;
+  let hasBackendThinkingResult = false;
+
+  function resolveFrontendThinkingMs(elapsedMs: number): number {
+    if (elapsedMs <= 0) return 0;
+    return hasExplicitReasoning || elapsedMs >= IMPLICIT_THINKING_MIN_MS ? elapsedMs : 0;
+  }
 
   // 请求结束时若模型已开始响应但从未吐出正文，思考耗时记到结束为止；
   // 从未收到响应（含非流式请求）则没有可区分的思考阶段，归零隐藏。
   function settleThinking(): void {
-    if (thinkingStartTime === 0) return;
-    thinkingMs.value = isPelicanGenerating.value ? Date.now() - thinkingStartTime : 0;
+    if (thinkingStartTime === 0 || hasBackendThinkingResult) {
+      thinkingStartTime = 0;
+      return;
+    }
+    thinkingMs.value = isPelicanGenerating.value
+      ? resolveFrontendThinkingMs(Date.now() - thinkingStartTime)
+      : 0;
     thinkingStartTime = 0;
   }
 
@@ -487,6 +595,8 @@ export const usePelicanTestStore = defineStore("pelicanTest", () => {
     thinkingMs.value = 0;
     retryAttempt.value = 0;
     thinkingStartTime = 0;
+    hasExplicitReasoning = false;
+    hasBackendThinkingResult = false;
 
     isPelicanRunning.value = true;
     isPelicanGenerating.value = false;
@@ -504,8 +614,11 @@ export const usePelicanTestStore = defineStore("pelicanTest", () => {
     timerId = setInterval(() => {
       const now = Date.now();
       durationMs.value = now - testStartTime;
-      if (thinkingStartTime > 0) {
-        thinkingMs.value = now - thinkingStartTime;
+      if (thinkingStartTime > 0 && !hasBackendThinkingResult) {
+        const elapsed = now - thinkingStartTime;
+        if (hasExplicitReasoning || elapsed >= IMPLICIT_THINKING_MIN_MS) {
+          thinkingMs.value = elapsed;
+        }
       }
     }, 50);
 
@@ -527,6 +640,8 @@ export const usePelicanTestStore = defineStore("pelicanTest", () => {
         retryAttempt.value = attempt - 1;
         thinkingMs.value = 0;
         thinkingStartTime = 0;
+        hasExplicitReasoning = false;
+        hasBackendThinkingResult = false;
 
         try {
           const res = await sendProbe({
@@ -539,20 +654,35 @@ export const usePelicanTestStore = defineStore("pelicanTest", () => {
             stream: isStream,
             timeoutSeconds,
             signal: abortController?.signal,
-            onStreamStart: () => {
+            onStreamStart: (meta) => {
               if (runId === currentRunId && !abortController?.signal.aborted) {
                 isPelicanGenerating.value = true;
-                if (thinkingStartTime === 0) {
+                if (meta?.hasText) {
+                  thinkingStartTime = 0;
+                  thinkingMs.value = 0;
+                  hasBackendThinkingResult = true;
+                  return;
+                }
+                if (meta?.hasReasoning) {
+                  hasExplicitReasoning = true;
+                }
+                if (thinkingStartTime === 0 && !hasBackendThinkingResult) {
                   thinkingMs.value = 0;
                   thinkingStartTime = Date.now();
                 }
               }
             },
-            onStreamProgress: (text) => {
+            onStreamProgress: (text, meta) => {
               if (runId === currentRunId && !abortController?.signal.aborted) {
-                if (text.length > 0 && thinkingStartTime > 0) {
-                  thinkingMs.value = Date.now() - thinkingStartTime;
-                  thinkingStartTime = 0;
+                if (text.trim().length > 0) {
+                  if (meta && meta.thinkingMs !== undefined) {
+                    thinkingMs.value = meta.thinkingMs ?? 0;
+                    thinkingStartTime = 0;
+                    hasBackendThinkingResult = true;
+                  } else if (thinkingStartTime > 0) {
+                    thinkingMs.value = resolveFrontendThinkingMs(Date.now() - thinkingStartTime);
+                    thinkingStartTime = 0;
+                  }
                 }
                 streamedCharCount.value = text.length;
                 streamedTextTail.value = text.slice(-STREAM_TEXT_TAIL_LENGTH);
@@ -561,6 +691,12 @@ export const usePelicanTestStore = defineStore("pelicanTest", () => {
           });
 
           if (runId !== currentRunId || abortController?.signal.aborted) return;
+
+          if (res.thinking_ms !== undefined) {
+            thinkingMs.value = res.thinking_ms ?? 0;
+            thinkingStartTime = 0;
+            hasBackendThinkingResult = true;
+          }
 
           lastResponseText = res.text || "";
           // 含此前失败的请求与重试间隔的端到端累计值；后端 duration_ms 仅覆盖本次请求，直接采用会让已显示的计时倒退
@@ -663,6 +799,8 @@ export const usePelicanTestStore = defineStore("pelicanTest", () => {
     thinkingMs.value = 0;
     retryAttempt.value = 0;
     thinkingStartTime = 0;
+    hasExplicitReasoning = false;
+    hasBackendThinkingResult = false;
     testStartTime = 0;
     testedModel.value = "";
     errorMsg.value = null;
@@ -691,13 +829,15 @@ export const usePelicanTestStore = defineStore("pelicanTest", () => {
     hasTested,
     hasResult,
     pelicanPrompt,
-    pelicanCustomPrompt,
+    pelicanCustomPresets,
     pelicanHistoryList,
     bgTheme,
     showCode,
     setBgTheme,
     setShowCode,
     setPelicanPrompt,
+    renamePelicanCustomPreset,
+    deletePelicanCustomPreset,
     resetPelicanPrompt,
     startPelicanTest,
     cancelPelicanTest,

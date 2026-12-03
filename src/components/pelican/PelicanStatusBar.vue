@@ -26,6 +26,7 @@ const props = withDefaults(
     svgCopied: boolean;
     disabled?: boolean;
     gifAvailable?: boolean;
+    isAnimated?: boolean;
   }>(),
   {
     isGenerating: false,
@@ -39,6 +40,7 @@ const props = withDefaults(
     bgTheme: "dark",
     disabled: false,
     gifAvailable: false,
+    isAnimated: false,
   }
 );
 
@@ -105,7 +107,7 @@ function toggleBgTheme(): void {
       <span v-if="durationMs > 0 || isRunning" class="meta-item">
         耗时: <strong>{{ durationSeconds }}s</strong>
       </span>
-      <span v-if="showThinking" class="meta-item" title="从模型开始流式响应到输出首个正文字符的时间">
+      <span v-if="showThinking" class="meta-item" title="从模型进入思考阶段到输出首个正文字符的时间">
         思考: <strong>{{ thinkingLabel }}</strong>
       </span>
     </div>
@@ -143,6 +145,7 @@ function toggleBgTheme(): void {
         :content-type="contentType"
         :disabled="disabled"
         :gif-available="gifAvailable"
+        :is-animated="isAnimated"
         @download="emit('download', $event)"
       />
 

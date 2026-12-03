@@ -922,4 +922,365 @@ describe("配置分组管理、拖拽归组与级联删除测试套件", () => {
   });
 });
 
+describe("复制配置项 duplicateConfigItem 测试套件", () => {
+  it("复制配置时在原项正下方生成完全相同的副本并在名称末尾添加递增序号", () => {
+    storage.clear();
+    setActivePinia(createPinia());
+    const store = useConfigStore();
+    store.loadConfig();
+
+    const group = store.createConfigGroup("主力分组")!;
+    const itemA: ConfigItem = {
+      id: "cfg_a",
+      name: "bl_大概率不降智0039",
+      baseUrl: "https://beiluoxi.top",
+      apiKey: "sk-c-749d",
+      apiFormat: "responses",
+      modelName: "gpt-6.2-sol",
+      reasoningEffort: "medium",
+      stream: false,
+      isCustomModel: true,
+      groupId: group.id,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const itemB: ConfigItem = {
+      id: "cfg_b",
+      name: "bl_不降智0055",
+      baseUrl: "https://beiluoxi.top",
+      apiKey: "sk-d-cb88",
+      apiFormat: "chat_completions",
+      modelName: "gpt-6.2-sol",
+      reasoningEffort: "high",
+      stream: true,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    store.configList = [itemA, itemB];
+    store.applyConfig(itemA);
+
+    // 第一次复制 itemA：插入到 itemA 正下方，名称末尾加 (1)
+    const copy1 = store.duplicateConfigItem("cfg_a");
+    expect(copy1).not.toBeNull();
+    expect(copy1!.id).not.toBe("cfg_a");
+    expect(copy1!.name).toBe("bl_大概率不降智0039 (1)");
+    expect(copy1!.baseUrl).toBe(itemA.baseUrl);
+    expect(copy1!.apiKey).toBe(itemA.apiKey);
+    expect(copy1!.apiFormat).toBe(itemA.apiFormat);
+    expect(copy1!.modelName).toBe(itemA.modelName);
+    expect(copy1!.reasoningEffort).toBe(itemA.reasoningEffort);
+    expect(copy1!.stream).toBe(itemA.stream);
+    expect(copy1!.isCustomModel).toBe(true);
+    expect(copy1!.groupId).toBe(group.id);
+    expect(store.configList.map((c) => c.id)).toEqual(["cfg_a", copy1!.id, "cfg_b"]);
+    expect(store.activeConfigId).toBe("cfg_a");
+
+    // 再次复制原 itemA：自动跳过 (1) 生成 (2)，插入到 itemA 正下方
+    const copy2 = store.duplicateConfigItem("cfg_a");
+    expect(copy2).not.toBeNull();
+    expect(copy2!.name).toBe("bl_大概率不降智0039 (2)");
+    expect(store.configList.map((c) => c.id)).toEqual(["cfg_a", copy2!.id, copy1!.id, "cfg_b"]);
+
+    // 复制已有序号的副本 copy1：自动递增并避开已存在的 (2)，生成 (3)
+    const copy3 = store.duplicateConfigItem(copy1!.id);
+    expect(copy3).not.toBeNull();
+    expect(copy3!.name).toBe("bl_大概率不降智0039 (3)");
+    expect(store.configList.map((c) => c.id)).toEqual([
+      "cfg_a",
+      copy2!.id,
+      copy1!.id,
+      copy3!.id,
+      "cfg_b",
+    ]);
+
+    // 持久化校验
+    const persisted = JSON.parse(storage.get(CONFIG_LIST_STORAGE_KEY)!) as ConfigItem[];
+    expect(persisted.map((c) => c.name)).toEqual([
+      "bl_大概率不降智0039",
+      "bl_大概率不降智0039 (2)",
+      "bl_大概率不降智0039 (1)",
+      "bl_大概率不降智0039 (3)",
+      "bl_不降智0055",
+    ]);
+
+    // 不存在的 ID 返回 null 且列表不变
+    expect(store.duplicateConfigItem("non-existent-id")).toBeNull();
+    expect(store.configList).toHaveLength(5);
+  });
+});
+
+describe("根级混合自由排序 moveConfigRootEntry 测试套件", () => {
+  it("支持配置项与分组无限制混合换位、跨组拖出并持久化恢复", () => {
+    storage.clear();
+    setActivePinia(createPinia());
+    const store = useConfigStore();
+    store.loadConfig();
+
+    const g1 = store.createConfigGroup("分组1")!;
+    const g2 = store.createConfigGroup("分组2")!;
+
+    store.handleSaveConfigItem({
+      name: "组内1",
+      baseUrl: "https://api.in1.com",
+      apiKey: "sk-in1",
+      modelName: "gpt-4o",
+      groupId: g1.id,
+    });
+    const in1Id = store.configList[0].id;
+
+    store.handleSaveConfigItem({
+      name: "根配置A",
+      baseUrl: "https://api.a.com",
+      apiKey: "sk-a",
+      modelName: "gpt-4o",
+    });
+    const rootAId = store.configList[1].id;
+
+    store.handleSaveConfigItem({
+      name: "根配置B",
+      baseUrl: "https://api.b.com",
+      apiKey: "sk-b",
+      modelName: "gpt-4o",
+    });
+    const rootBId = store.configList[2].id;
+
+    // 初始顺序：g1, g2, rootA, rootB
+    expect(store.configRootOrder).toEqual([
+      { type: "group", id: g1.id },
+      { type: "group", id: g2.id },
+      { type: "item", id: rootAId },
+      { type: "item", id: rootBId },
+    ]);
+
+    // 1. 将 rootB 拖到 g1 上方
+    expect(
+      store.moveConfigRootEntry(
+        { type: "item", id: rootBId },
+        { type: "group", id: g1.id },
+        "before"
+      )
+    ).toBe(true);
+    expect(store.configRootOrder).toEqual([
+      { type: "item", id: rootBId },
+      { type: "group", id: g1.id },
+      { type: "group", id: g2.id },
+      { type: "item", id: rootAId },
+    ]);
+
+    // 2. 将 g2 拖到 rootA 下方
+    expect(
+      store.moveConfigRootEntry(
+        { type: "group", id: g2.id },
+        { type: "item", id: rootAId },
+        "after"
+      )
+    ).toBe(true);
+    expect(store.configRootOrder).toEqual([
+      { type: "item", id: rootBId },
+      { type: "group", id: g1.id },
+      { type: "item", id: rootAId },
+      { type: "group", id: g2.id },
+    ]);
+
+    // 3. 将组内项 in1 直接拖到 g1 之前（自动移出分组并定位到 g1 上方）
+    expect(
+      store.moveConfigRootEntry(
+        { type: "item", id: in1Id },
+        { type: "group", id: g1.id },
+        "before"
+      )
+    ).toBe(true);
+    expect(store.configList.find((c) => c.id === in1Id)?.groupId).toBeUndefined();
+    expect(store.configRootOrder).toEqual([
+      { type: "item", id: rootBId },
+      { type: "item", id: in1Id },
+      { type: "group", id: g1.id },
+      { type: "item", id: rootAId },
+      { type: "group", id: g2.id },
+    ]);
+
+    // 4. 复制根级配置 rootA，副本紧跟在 rootA 正下方
+    const duplicated = store.duplicateConfigItem(rootAId)!;
+    expect(store.configRootOrder).toEqual([
+      { type: "item", id: rootBId },
+      { type: "item", id: in1Id },
+      { type: "group", id: g1.id },
+      { type: "item", id: rootAId },
+      { type: "item", id: duplicated.id },
+      { type: "group", id: g2.id },
+    ]);
+
+    // 5. 持久化恢复验证
+    setActivePinia(createPinia());
+    const freshStore = useConfigStore();
+    freshStore.loadConfig();
+    expect(freshStore.configRootOrder).toEqual([
+      { type: "item", id: rootBId },
+      { type: "item", id: in1Id },
+      { type: "group", id: g1.id },
+      { type: "item", id: rootAId },
+      { type: "item", id: duplicated.id },
+      { type: "group", id: g2.id },
+    ]);
+  });
+
+  it("importConfigs 支持在覆盖与合并模式下保留自定义 rootOrder", () => {
+    storage.clear();
+    setActivePinia(createPinia());
+    const store = useConfigStore();
+    store.loadConfig();
+
+    store.importConfigs(
+      {
+        groups: [{ id: "g_ext", name: "外部组" }],
+        items: [
+          {
+            id: "i_ext_1",
+            name: "外部根配置",
+            baseUrl: "https://api.ext1.com",
+            apiKey: "sk-ext1",
+          },
+          {
+            id: "i_ext_2",
+            name: "外部组内配置",
+            baseUrl: "https://api.ext2.com",
+            apiKey: "sk-ext2",
+            groupId: "g_ext",
+          },
+        ],
+        rootOrder: [
+          { type: "item", id: "i_ext_1" },
+          { type: "group", id: "g_ext" },
+        ],
+      },
+      "overwrite"
+    );
+
+    expect(store.configRootOrder).toEqual([
+      { type: "item", id: "i_ext_1" },
+      { type: "group", id: "g_ext" },
+    ]);
+  });
+});
+
+describe("测试进行中保存与更新当前配置测试套件", () => {
+  it("测试进行中时，未保存配置可通过 save-current 正常保存到配置列表且不影响正在运行的配置", () => {
+    storage.clear();
+    setActivePinia(createPinia());
+    const store = useConfigStore();
+    const probeStore = useProbeTestStore();
+    store.loadConfig();
+
+    store.probeConfig.baseUrl = "https://api.running.com";
+    store.probeConfig.apiKey = "sk-running-123";
+    store.probeConfig.modelName = "gpt-4o";
+    probeStore.isRunning = true;
+
+    expect(store.canSaveCurrent).toBe(true);
+    store.openSaveCurrentModal();
+    expect(store.configEditModalMode).toBe("save-current");
+
+    store.handleSaveConfigItem({
+      name: "运行中保存的配置",
+      baseUrl: "https://api.running.com",
+      apiKey: "sk-running-123",
+      apiFormat: "chat_completions",
+      modelName: "gpt-4o",
+      reasoningEffort: "high",
+      stream: true,
+    });
+
+    expect(store.configList).toHaveLength(1);
+    expect(store.configList[0].name).toBe("运行中保存的配置");
+    expect(store.activeConfigId).toBe(store.configList[0].id);
+    expect(store.activeConfigName).toBe("运行中保存的配置");
+    expect(store.probeConfig.baseUrl).toBe("https://api.running.com");
+    expect(store.probeConfig.apiKey).toBe("sk-running-123");
+    expect(store.probeConfig.modelName).toBe("gpt-4o");
+  });
+
+  it("save-current 模式下在弹窗内改用不同凭据新建预设时，成功入库但不误绑定 activeConfigId 且不改动运行中配置", () => {
+    storage.clear();
+    setActivePinia(createPinia());
+    const store = useConfigStore();
+    const probeStore = useProbeTestStore();
+    store.loadConfig();
+
+    store.probeConfig.baseUrl = "https://api.running.com";
+    store.probeConfig.apiKey = "sk-running-123";
+    store.probeConfig.modelName = "gpt-4o";
+    probeStore.isRunning = true;
+
+    store.openSaveCurrentModal();
+    store.handleSaveConfigItem({
+      name: "弹窗改凭据后的配置",
+      baseUrl: "https://api.other.com",
+      apiKey: "sk-other-456",
+      apiFormat: "chat_completions",
+      modelName: "claude-3-7-sonnet",
+      reasoningEffort: "high",
+      stream: true,
+    });
+
+    expect(store.configList).toHaveLength(1);
+    expect(store.configList[0].name).toBe("弹窗改凭据后的配置");
+    expect(store.activeConfigId).toBeNull();
+    expect(store.activeConfigName).toBe("");
+    expect(store.probeConfig.baseUrl).toBe("https://api.running.com");
+    expect(store.probeConfig.apiKey).toBe("sk-running-123");
+    expect(store.probeConfig.modelName).toBe("gpt-4o");
+  });
+
+  it("测试进行中时，已保存配置修改参数后可调用 updateCurrentConfig 直接更新并持久化", () => {
+    storage.clear();
+    setActivePinia(createPinia());
+    const store = useConfigStore();
+    const probeStore = useProbeTestStore();
+    store.loadConfig();
+
+    const itemA: ConfigItem = {
+      id: "cfg_running_update",
+      name: "运行中更新测试",
+      baseUrl: "https://api.update.com",
+      apiKey: "sk-update-123",
+      apiFormat: "chat_completions",
+      modelName: "gpt-4o",
+      reasoningEffort: "high",
+      stream: true,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    store.configList = [itemA];
+    store.applyConfig(itemA);
+
+    store.probeConfig.modelName = "gpt-4.1";
+    probeStore.isRunning = true;
+
+    expect(store.isConfigModified).toBe(true);
+    expect(store.updateCurrentConfig()).toBe(true);
+
+    expect(store.configList[0].modelName).toBe("gpt-4.1");
+    expect(store.probeConfig.modelName).toBe("gpt-4.1");
+    const persisted = JSON.parse(storage.get(CONFIG_LIST_STORAGE_KEY)!) as ConfigItem[];
+    expect(persisted[0].modelName).toBe("gpt-4.1");
+  });
+});
+
+describe("Base URL 显隐状态管理", () => {
+  it("isBaseUrlVisible 默认为 true，调用 toggleBaseUrlVisibility 后可在 false 与 true 间切换", () => {
+    storage.clear();
+    setActivePinia(createPinia());
+    const store = useConfigStore();
+
+    expect(store.isBaseUrlVisible).toBe(true);
+
+    store.toggleBaseUrlVisibility();
+    expect(store.isBaseUrlVisible).toBe(false);
+
+    store.toggleBaseUrlVisibility();
+    expect(store.isBaseUrlVisible).toBe(true);
+  });
+});
+
+
 

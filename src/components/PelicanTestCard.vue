@@ -6,6 +6,8 @@ import { usePelicanExportStore } from "../stores/pelicanExport";
 import type { PelicanDownloadFormat } from "../services/pelicanExportTypes";
 import { canExportPelicanGif } from "../services/pelicanGif";
 import { DEFAULT_PELICAN_PROMPT, type PelicanContentType, hasExtraneousText } from "../stores/pelicanTest";
+import type { PelicanCustomPreset } from "../data/pelicanPresets";
+import { resolvePelicanContentType } from "./pelican/pelicanPreview";
 import PelicanHeader from "./pelican/PelicanHeader.vue";
 import PelicanPromptBox from "./pelican/PelicanPromptBox.vue";
 import PelicanStatusBar from "./pelican/PelicanStatusBar.vue";
@@ -30,7 +32,7 @@ const props = withDefaults(
     errorMessage: string | null;
     hasTested: boolean;
     prompt?: string;
-    customPrompt?: string;
+    customPresets?: PelicanCustomPreset[];
   }>(),
   {
     isGenerating: false,
@@ -42,13 +44,15 @@ const props = withDefaults(
     thinkingMs: 0,
     retryAttempt: 0,
     prompt: DEFAULT_PELICAN_PROMPT,
-    customPrompt: "",
+    customPresets: () => [],
   }
 );
 
 const emit = defineEmits<{
   (e: "update:prompt", value: string): void;
   (e: "reset-prompt"): void;
+  (e: "rename-custom-preset", id: string, name: string): void;
+  (e: "delete-custom-preset", id: string): void;
 }>();
 
 import { usePelicanTestStore } from "../stores";
@@ -119,6 +123,14 @@ function scrollToBottom(): void {
 
 const displayContent = computed(() => props.content || props.svg || "");
 
+const resolvedContentType = computed(() =>
+  resolvePelicanContentType(props.contentType, displayContent.value)
+);
+
+const isAnimated = computed(() =>
+  pelicanExportStore.isContentAnimated(resolvedContentType.value, displayContent.value)
+);
+
 const shouldShowRawResponse = computed(() => {
   if (props.isRunning || !displayContent.value || !props.rawText) {
     return false;
@@ -152,9 +164,11 @@ async function handleDownloadContent(format: PelicanDownloadFormat): Promise<voi
     <!-- 提示词展示与编辑模块 -->
     <PelicanPromptBox
       :prompt="prompt"
-      :custom-prompt="customPrompt"
+      :custom-presets="customPresets"
       :is-running="isRunning"
       @update:prompt="emit('update:prompt', $event)"
+      @rename-custom-preset="(id, name) => emit('rename-custom-preset', id, name)"
+      @delete-custom-preset="emit('delete-custom-preset', $event)"
     />
 
     <!-- 状态指示条（如果有测试信息或正在测试） -->
@@ -177,6 +191,7 @@ async function handleDownloadContent(format: PelicanDownloadFormat): Promise<voi
       :svg-copied="svgCopied"
       :disabled="pelicanExportStore.isExporting"
       :gif-available="gifAvailable"
+      :is-animated="isAnimated"
       @update:bg-theme="pelicanStore.setBgTheme"
       @update:show-code="pelicanStore.setShowCode"
       @copy-svg="handleCopyContent"

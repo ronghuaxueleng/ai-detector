@@ -39,12 +39,16 @@ const updaterStore = useUpdaterStore();
 const { showToast } = useToast();
 useSettingsStore();
 
+const isDev = import.meta.env.DEV;
+
 onMounted(() => {
   configStore.loadConfig();
   probeStore.initStartupFingerprintCheck();
   void candyStore.initCandyChallenges();
   updaterStore.initAutoCheck();
-  document.addEventListener("keydown", handleGlobalKeydown);
+  if (isDev) {
+    document.addEventListener("keydown", handleGlobalKeydown);
+  }
 });
 
 let scrollRafId: number | null = null;
@@ -166,7 +170,9 @@ watch(
 onUnmounted(() => {
   cancelScroll();
   updaterStore.disposeAutoCheck();
-  document.removeEventListener("keydown", handleGlobalKeydown);
+  if (isDev) {
+    document.removeEventListener("keydown", handleGlobalKeydown);
+  }
 });
 
 function handleOpenGithub(): void {
@@ -175,6 +181,7 @@ function handleOpenGithub(): void {
 
 // 诊断能力仅面向开发者，不提供可见入口；打开方式见 docs/diagnostics.md
 function handleGlobalKeydown(event: KeyboardEvent): void {
+  if (!isDev) return;
   if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === "d") {
     event.preventDefault();
     if (appStore.isDiagnosticsModalOpen) {
@@ -243,9 +250,11 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
           :error-message="pelicanStore.errorMsg"
           :has-tested="pelicanStore.hasTested"
           :prompt="pelicanStore.pelicanPrompt"
-          :custom-prompt="pelicanStore.pelicanCustomPrompt"
+          :custom-presets="pelicanStore.pelicanCustomPresets"
           @update:prompt="pelicanStore.setPelicanPrompt"
           @reset-prompt="pelicanStore.resetPelicanPrompt"
+          @rename-custom-preset="pelicanStore.renamePelicanCustomPreset"
+          @delete-custom-preset="pelicanStore.deletePelicanCustomPreset"
         />
       </div>
 
@@ -295,6 +304,7 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
       :is-open="configStore.isConfigListModalOpen"
       :configs="configStore.configList"
       :groups="configStore.configGroups"
+      :root-order="configStore.configRootOrder"
       :active-config-id="configStore.activeConfigId"
       :can-save-current="configStore.canSaveCurrent"
       :is-current-running="appStore.isCurrentRunning"
@@ -318,6 +328,7 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
       @open-create="configStore.openCreateConfigModal"
       @open-edit="configStore.openEditConfigModal"
       @open-save-current="configStore.openSaveCurrentModal"
+      @duplicate="configStore.duplicateConfigItem"
       @delete="configStore.deleteConfigItem"
       @reorder="({ sourceId, targetId, position }) => configStore.moveConfigItem(sourceId, targetId, position)"
       @create-group="configStore.createConfigGroup"
@@ -328,6 +339,7 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
       @toggle-all-groups="configStore.setAllConfigGroupsCollapsed"
       @move-to-group="({ configId, groupId }) => configStore.moveConfigToGroup(configId, groupId)"
       @reorder-group="({ sourceId, targetId, position }) => configStore.moveConfigGroup(sourceId, targetId, position)"
+      @reorder-root="({ source, target, position }) => configStore.moveConfigRootEntry(source, target, position)"
     />
 
     <!-- 添加 / 编辑 / 保存当前配置弹窗 -->
@@ -375,8 +387,9 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
     <!-- 应用更新弹窗 -->
     <UpdateDialog />
 
-    <!-- 开发者诊断弹窗：仅由隐藏快捷键唤起，日志只存内存 -->
+    <!-- 开发者诊断弹窗：仅在开发环境由隐藏快捷键唤起，日志只存内存 -->
     <DiagnosticsModal
+      v-if="isDev"
       :is-open="appStore.isDiagnosticsModalOpen"
       @close="appStore.closeDiagnosticsModal"
     />
